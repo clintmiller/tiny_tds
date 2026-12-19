@@ -25,6 +25,7 @@ typedef struct {
   RETCODE dbsqlok_retcode;
   short int dbcancel_sent;
   short int nonblocking;
+  int nonblocking_interrupt_state;
   short int nonblocking_errors_length;
   short int nonblocking_errors_size;
   tinytds_errordata *nonblocking_errors;

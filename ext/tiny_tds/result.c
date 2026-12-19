@@ -89,6 +89,7 @@ VALUE rb_tinytds_new_result_obj(tinytds_client_wrapper *cwrap)
 
 // No GVL Helpers
 
+#ifdef _WIN32
 #define NOGVL_DBCALL(_dbfunction, _client) ( \
   (RETCODE)(intptr_t)rb_thread_call_without_gvl( \
     (void *(*)(void *))_dbfunction, _client, \
@@ -101,11 +102,24 @@ static void dbcancel_ubf(DBPROCESS *client)
   dbcancel(client);
   userdata->dbcancel_sent = 1;
 }
+#else
+/*
+RUBY_UBF_IO wakes the thread from poll(2) without cancelling the batch.
+FreeTDS then calls the client's interrupt handler, which runs Ruby's pending
+interrupts and cancels the batch only if one of them raises.
+*/
+#define NOGVL_DBCALL(_dbfunction, _client) ( \
+  (RETCODE)(intptr_t)rb_thread_call_without_gvl( \
+    (void *(*)(void *))_dbfunction, _client, \
+    RUBY_UBF_IO, NULL ) \
+)
+#endif
 
 static void nogvl_setup(DBPROCESS *client)
 {
   GET_CLIENT_USERDATA(client);
   userdata->nonblocking = 1;
+  userdata->nonblocking_interrupt_state = 0;
   userdata->nonblocking_errors_length = 0;
   userdata->nonblocking_errors = malloc(ERRORS_STACK_INIT_SIZE * sizeof(tinytds_errordata));
   userdata->nonblocking_errors_size = ERRORS_STACK_INIT_SIZE;
@@ -114,8 +128,20 @@ static void nogvl_setup(DBPROCESS *client)
 static void nogvl_cleanup(DBPROCESS *client)
 {
   GET_CLIENT_USERDATA(client);
+  int interrupt_state = userdata->nonblocking_interrupt_state;
   userdata->nonblocking = 0;
+  userdata->nonblocking_interrupt_state = 0;
   userdata->timing_out = 0;
+
+  if (interrupt_state) {
+    // The errors are only the cancel's consequences; the Ruby exception wins.
+    free(userdata->nonblocking_errors);
+    userdata->nonblocking_errors = NULL;
+    userdata->nonblocking_errors_length = 0;
+    userdata->nonblocking_errors_size = 0;
+    rb_jump_tag(interrupt_state);
+  }
+
   /*
   Now that the blocking operation is done, we can finally throw any
   exceptions based on errors from SQL Server.

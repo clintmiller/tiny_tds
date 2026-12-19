@@ -1,5 +1,6 @@
 ## (unreleased)
 
+* Keep a query running when a signal interrupts it and its trap handler returns, such as a child process exiting (`SIGCHLD`) or a trapped `USR1`. On Ruby 3.3 and later, these signals cancelled the batch, and the query returned no rows or a partial result instead of raising. `Thread#kill`, `Thread#raise`, `Timeout.timeout` and `Interrupt` still cancel the batch promptly. Fixes #598.
 * Raise a login error after `dbopen` returns, not from inside FreeTDS. A failed connection attempt no longer leaks the half-open connection (70 KB to 150 KB of native memory each time). Close the connection before the error when the server negotiates a TDS version older than 7.3.
 * Free the errors that a non-blocking call collects before the extension raises them. Each SQL Server error no longer leaks about 4 KB of native memory.
 
