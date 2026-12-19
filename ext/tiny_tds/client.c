@@ -286,30 +286,59 @@ int tinytds_msg_handler(DBPROCESS *dbproc, DBINT msgno, int msgstate, int severi
 
 /*
 Used by dbsetinterrupt -
-This gets called periodically while waiting on a read from the server
-Right now, we only care about cases where a read from the server is
-taking longer than the specified timeout and dbcancel is not working.
-In these cases we decide that we actually want to handle the interrupt
+FreeTDS calls this while it waits on the server: once a second, and whenever
+poll(2) is interrupted. During a GVL-free call, RUBY_UBF_IO interrupts that
+poll(2), so a Ruby interrupt reaches handle_interrupt while FreeTDS waits.
 */
 static int check_interrupt(void *ptr)
 {
   GET_CLIENT_USERDATA((DBPROCESS *)ptr);
-  return userdata->timing_out;
+  return userdata->timing_out || userdata->nonblocking;
+}
+
+static VALUE check_ruby_interrupts(VALUE unused)
+{
+  rb_thread_check_ints();
+  return Qnil;
+}
+
+static void *check_ruby_interrupts_with_gvl(void *unused)
+{
+  int state = 0;
+  rb_protect(check_ruby_interrupts, Qnil, &state);
+  return (void *)(intptr_t)state;
 }
 
 /*
 Used by dbsetinterrupt -
 This gets called if check_interrupt returns TRUE.
-Right now, this is only used in cases where a read from the server is
-taking longer than the specified timeout and dbcancel is not working.
-Return INT_CANCEL to abort the current command batch.
+
+A read that has taken longer than the specified timeout, with dbcancel not
+working, aborts the command batch.
+
+During a GVL-free call, it runs Ruby's pending interrupts. A signal whose trap
+handler returns leaves the query running. A pending exception, such as
+Thread#kill, Thread#raise or Timeout, cancels the batch: dbcancel only flags
+the cancel here, because this thread is the one reading, and FreeTDS sends the
+attention and drains the results when it resumes the wait. nogvl_cleanup
+re-raises the exception once the call returns.
 */
 static int handle_interrupt(void *ptr)
 {
-  GET_CLIENT_USERDATA((DBPROCESS *)ptr);
+  DBPROCESS *client = (DBPROCESS *)ptr;
+  GET_CLIENT_USERDATA(client);
 
   if (userdata->timing_out) {
     return INT_CANCEL;
+  }
+
+  if (userdata->nonblocking && !userdata->nonblocking_interrupt_state) {
+    userdata->nonblocking_interrupt_state = (int)(intptr_t)rb_thread_call_with_gvl(check_ruby_interrupts_with_gvl, NULL);
+
+    if (userdata->nonblocking_interrupt_state) {
+      dbcancel(client);
+      userdata->dbcancel_sent = 1;
+    }
   }
 
   return INT_CONTINUE;
@@ -322,6 +351,7 @@ static void rb_tinytds_client_reset_userdata(tinytds_client_userdata *userdata)
   userdata->dbsqlok_sent = 0;
   userdata->dbcancel_sent = 0;
   userdata->nonblocking = 0;
+  userdata->nonblocking_interrupt_state = 0;
   // the following is mainly done for consistency since the values are reset accordingly in nogvl_setup/cleanup.
   // the nonblocking_errors array does not need to be freed here. That is done as part of nogvl_cleanup.
   userdata->nonblocking_errors_length = 0;
